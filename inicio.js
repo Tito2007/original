@@ -168,6 +168,19 @@ async function accionReconciliarEstados() {
     }
 }
 
+// ===== ADMIN: Reparar herramientas huérfanas =====
+async function accionRepararHerramientasOrfanas() {
+    try {
+        showLoading();
+        const cantidad = await repararHerramientasOrfanas();
+        showNotification(`${cantidad} herramienta${cantidad !== 1 ? 's' : ''} reparada${cantidad !== 1 ? 's' : ''}`, 'success');
+    } catch (e) {
+        showNotification('Error reparando herramientas: ' + e.message, 'error');
+    } finally {
+        hideLoading();
+    }
+}
+
 // ===== ADMIN: Depurar herramientas =====
 async function accionDepurarHerramientas() {
     try {
@@ -1969,6 +1982,97 @@ async function reconciliarEstadoHerramientas() {
         console.log('✅ Reconciliación completada');
     } catch (e) {
         console.warn('⚠️ Reconciliación falló:', e.message);
+    }
+}
+
+// ===== REPARACIÓN DE HERRAMIENTAS HUÉRFANAS =====
+/**
+ * Repara herramientas que están marcadas como "en_uso" pero sin asignación válida
+ * Esta función es más agresiva y directa que la reconciliación
+ */
+async function repararHerramientasOrfanas() {
+    try {
+        console.log('🔨 Iniciando reparación de herramientas huérfanas...');
+        
+        // Obtener todas las herramientas con en_uso = TRUE
+        const { data: herramientasEnUso } = await window.supabaseClient
+            .from('herramientas')
+            .select('id, nombre, en_uso, danada')
+            .eq('en_uso', true)
+            .limit(1500);
+
+        console.log('📋 Herramientas marcadas como en_uso:', herramientasEnUso?.length || 0);
+
+        const herramientasARepair = [];
+
+        // Verificar cada herramienta en uso
+        for (const herramienta of (herramientasEnUso || [])) {
+            // Si está dañada, debe estar en LIBRE
+            if (herramienta.danada) {
+                console.log(`⚠️ "${herramienta.nombre}" está DAÑADA pero marcada como EN USO → Reparando a LIBRE`);
+                herramientasARepair.push({ id: herramienta.id, nombre: herramienta.nombre, razon: 'estaba_danada' });
+                continue;
+            }
+
+            // Buscar asignación activa válida - consulta simple y directa
+            const { data: asignaciones } = await window.supabaseClient
+                .from('asignaciones')
+                .select('id, usuario_salon_id')
+                .eq('herramienta_id', herramienta.id)
+                .eq('devuelta', false)
+                .limit(1);
+
+            // Si no hay asignación activa
+            if (!asignaciones || asignaciones.length === 0) {
+                console.log(`❌ "${herramienta.nombre}" está EN USO pero NO tiene asignación activa → Reparando a LIBRE`);
+                herramientasARepair.push({ id: herramienta.id, nombre: herramienta.nombre, razon: 'sin_asignacion' });
+                continue;
+            }
+
+            // Verificar que el usuario existe
+            const { data: usuario } = await window.supabaseClient
+                .from('usuarios_salon')
+                .select('id')
+                .eq('id', asignaciones[0].usuario_salon_id)
+                .limit(1)
+                .maybeSingle();
+
+            // Si el usuario no existe
+            if (!usuario) {
+                console.log(`❌ "${herramienta.nombre}" tiene asignación pero el usuario fue BORRADO → Reparando a LIBRE`);
+                herramientasARepair.push({ id: herramienta.id, nombre: herramienta.nombre, razon: 'usuario_borrado' });
+                continue;
+            }
+
+            console.log(`✅ "${herramienta.nombre}" tiene asignación válida`);
+        }
+
+        console.log(`🔧 Reparando ${herramientasARepair.length} herramientas...`);
+        
+        // Actualizar todas las herramientas a reparar a en_uso = FALSE
+        for (const h of herramientasARepair) {
+            const { error } = await window.supabaseClient
+                .from('herramientas')
+                .update({ en_uso: false })
+                .eq('id', h.id);
+            
+            if (error) {
+                console.error(`❌ Error reparando "${h.nombre}":`, error);
+            } else {
+                console.log(`✅ "${h.nombre}" REPARADA (${h.razon})`);
+            }
+        }
+
+        // Recargar datos
+        await cargarHerramientas();
+        await cargarListadoHerramientasNueva();
+        filtrarHerramientas();
+        
+        console.log(`✅ Reparación completada: ${herramientasARepair.length} herramientas reparadas`);
+        return herramientasARepair.length;
+    } catch (e) {
+        console.error('❌ Error en reparación de herramientas:', e.message);
+        return 0;
     }
 }
 
